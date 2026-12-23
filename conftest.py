@@ -2,7 +2,8 @@ import os
 import sys
 
 os.environ["POCKETBOLT_NO_AUTOAPP"] = "1"
-for k in ("PLAID_CLIENT_ID", "PLAID_SECRET", "STRIPE_SECRET_KEY", "STRIPE_PUBLISHABLE_KEY"):
+for k in ("PLAID_CLIENT_ID", "PLAID_SECRET", "STRIPE_SECRET_KEY", "STRIPE_PUBLISHABLE_KEY",
+          "STRIPE_CHECKOUT_SECRET_KEY", "STRIPE_WEBHOOK_SECRET", "PUBLIC_BASE_URL"):
     os.environ.pop(k, None)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 

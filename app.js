@@ -114,6 +114,7 @@
             <label>Password</label><input name="password" type="password" autocomplete="current-password" required>`}
           <div class="err" id="autherr"></div>
           <button class="btn primary block" type="submit">${mode === "signup" ? "Create account" : "Log in"}</button>
+          <p class="small" style="text-align:center"><a href="/checkout">Pay for a service</a></p>
           ${mode === "login" ? `<div class="hint">Demo accounts: <b>denzel</b>, <b>maya</b>, <b>jordan</b> · password <b>demo1234</b></div>` : ""}
         </form>
       </div>`;

@@ -1,11 +1,11 @@
-# ⚡ PocketBolt — P2P payments prototype (TEST MODE)
+# ⚡ PocketBolt — P2P wallet prototype (TEST MODE)
 
 PocketBolt is a Cash App / Venmo-style peer-to-peer payments app: sign up, link a bank
 or a debit/credit card, add cash, send money to anyone by **$handle, phone or email**,
 request money, accept/decline requests, cash out, and share a QR pay link.
 
-> **Test mode only. No real money moves.** Every bank, card and balance is simulated
-> unless you plug in Plaid **sandbox** and Stripe **test** keys (live Stripe keys are refused).
+> **The P2P wallet remains test mode; it does not transfer or store real money.** A separate
+> optional Stripe Checkout flow can take direct payments for your own services.
 
 ## Features
 - Sign up / log in (passwords hashed with Werkzeug scrypt, HttpOnly session cookie, login rate limit)
@@ -15,6 +15,7 @@ request money, accept/decline requests, cash out, and share a QR pay link.
 - Send money from your balance **or** straight from a linked card/bank
 - Request money, accept (pay) / decline / cancel requests
 - Add cash and cash out (simulated)
+- Separate Stripe-hosted service checkout at `/checkout` (customer-entered amounts, up to $5,000; never credits a PocketBolt wallet)
 - Activity feed and pending-request badge, auto-refresh every 10 s plus on app resume; toast, vibration and (opt-in) system notification for incoming money
 - Tabs: Home, Pay (big amount keypad + recipient autocomplete), Activity, Cards, Profile
 - QR code and deep link for your pay handle (`/pay/<handle>?amount=12`), Web Share API, copy link
@@ -31,16 +32,17 @@ python3 -m venv venv && ./venv/bin/pip install -r requirements.txt
 ./venv/bin/python seed.py
 ./venv/bin/gunicorn -w 1 --threads 8 -b 0.0.0.0:8000 app:app     # or: ./venv/bin/python app.py
 ```
-Open http://localhost:8000. Demo logins: **denzel**, **maya**, **jordan** — password **demo1234**.
+Open http://localhost:8000. Demo logins: **denzel**, **maya**, **jordan** — password **demo1234**. Demo wallets start at $0; all local add-cash and ACH actions are simulations only.
 
 Sandbox test values: bank login `user_good` / `pass_good`; card `4242 4242 4242 4242` (works),
 `4000 0000 0000 0002` (declined), any future expiry, any CVC.
 
 ## Tests
 ```bash
+./venv/bin/python prepare_deploy.py
 ./venv/bin/python -m pytest -q
 ```
-33 tests cover amount parsing, password hashing, auth, sends by handle/email/phone, overdraft
+36 tests cover amount parsing, password hashing, auth, sends by handle/email/phone, overdraft
 blocking, rollback on failure, the DB constraint, 50-thread concurrent transfers (exactly 20 of
 50 $5 sends succeed from a $100 wallet, money is conserved), request pay/decline/cancel,
 add cash / cash out, card validation, card numbers never stored, and PWA assets.
@@ -52,6 +54,32 @@ Set these env vars and restart. The app switches automatically and the Cards tab
 |---|---|---|
 | Bank linking | `PLAID_CLIENT_ID`, `PLAID_SECRET`, (`PLAID_ENV=sandbox`) | Opens real Plaid Link; exchanges `public_token` → `access_token`, reads the account mask. `PlaidProvider.stripe_bank_token()` is the Plaid→Stripe processor handoff for real ACH. |
 | Cards | `STRIPE_SECRET_KEY` (sk_test_…), `STRIPE_PUBLISHABLE_KEY` | Stripe Elements card form + SetupIntent saves the card on a Stripe Customer; Add cash / pay-from-card create an off-session PaymentIntent. |
+
+## Direct service payments with Stripe Checkout
+
+The public `/checkout` page creates a Stripe-hosted card checkout for a customer-entered amount
+and optional invoice reference. The amount is not matched against an invoice system; use it only
+when customers are allowed to choose the amount, and reconcile references against your records.
+Confirmed payments are stored separately and only marked paid by a signature-verified Stripe
+webhook. This never funds or changes PocketBolt wallet balances.
+
+Configure these environment variables together:
+
+| Variable | Value |
+|---|---|
+| `STRIPE_CHECKOUT_SECRET_KEY` | Stripe `sk_test_…` while testing; only use `sk_live_…` after your Stripe account is approved |
+| `STRIPE_WEBHOOK_SECRET` | Signing secret for the webhook endpoint `/api/stripe/webhook` |
+| `PUBLIC_BASE_URL` | Your public HTTPS origin, e.g. `https://your-service.onrender.com` |
+
+In Stripe, add the endpoint `https://your-domain/api/stripe/webhook` and subscribe to
+`checkout.session.completed` and `checkout.session.expired`. Start with a test-mode endpoint
+and card; switch to live credentials only after business verification. **Live checkout refuses
+to start on `/tmp`; configure a persistent Render disk and set `POCKETBOLT_DB` to its mount path
+first.** Do not reuse the P2P wallet or represent its balances as withdrawable funds.
+
+This checkout implementation is a basic merchant-payment flow, not a guarantee of production
+readiness. Confirm your business is eligible with Stripe, and arrange appropriate service terms,
+refund/dispute handling, privacy notices, accounting, and any required licensing before charging.
 
 Other env: `PORT`, `SECRET_KEY`, `POCKETBOLT_DB`, `COOKIE_SECURE=1` (set when served over HTTPS).
 

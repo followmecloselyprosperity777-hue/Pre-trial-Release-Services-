@@ -1,10 +1,16 @@
+import hashlib
+import hmac
+import json
 import threading
+import time
 
 import pytest
 
 import db
 import ledger
 from ledger import LedgerError, parse_amount
+from app import create_app
+from seed import seed
 
 
 def bal(client):
@@ -232,5 +238,86 @@ def test_pwa_assets(app):
     assert c.get("/manifest.webmanifest").json["display"] == "standalone"
     assert c.get("/sw.js").status_code == 200
     assert c.get("/pay/alice").status_code == 200
+    assert c.get("/checkout").status_code == 200
     assert c.get("/api/qr.svg?data=hello").mimetype == "image/svg+xml"
     assert c.get("/api/config").json["test_mode"] is True
+
+
+def test_demo_seed_accounts_start_with_zero_balances(tmp_path):
+    path = str(tmp_path / "seed.db")
+    db.init_db(path)
+    seed(path)
+    conn = db.connect(path)
+    balances = conn.execute("SELECT balance_cents FROM users ORDER BY username").fetchall()
+    assert [row["balance_cents"] for row in balances] == [0, 0, 0]
+    assert conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM funding_sources").fetchone()[0] == 0
+    conn.close()
+
+
+def test_service_checkout_payment_is_confirmed_only_by_signed_webhook(tmp_path, monkeypatch):
+    monkeypatch.setenv("STRIPE_CHECKOUT_SECRET_KEY", "sk_test_example")
+    monkeypatch.setenv("STRIPE_WEBHOOK_SECRET", "whsec_example")
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://shop.example.test")
+
+    class FakeResponse:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return {"id": "cs_test_checkout123", "url": "https://checkout.stripe.test/session"}
+
+    monkeypatch.setattr("providers.requests.post", lambda *args, **kwargs: FakeResponse())
+    app = create_app(db_path=str(tmp_path / "checkout.db"), testing=True)
+    client = app.test_client()
+
+    assert client.post("/api/checkout", json={"amount": "5000.01"}).status_code == 400
+    created = client.post("/api/checkout", json={"amount": "24.50", "reference": "invoice-17"})
+    assert created.status_code == 200
+    assert created.json["url"] == "https://checkout.stripe.test/session"
+    assert client.get("/api/checkout/status?session_id=cs_test_checkout123").json["status"] == "pending"
+
+    event = {
+        "id": "evt_test_paid_1",
+        "type": "checkout.session.completed",
+        "data": {"object": {
+            "id": "cs_test_checkout123",
+            "payment_status": "paid",
+            "currency": "usd",
+            "amount_total": 2450,
+        }},
+    }
+    payload = json.dumps(event).encode()
+    timestamp = str(int(time.time()))
+    digest = hmac.new(b"whsec_example", timestamp.encode() + b"." + payload, hashlib.sha256).hexdigest()
+    headers = {"Stripe-Signature": f"t={timestamp},v1={digest}"}
+
+    assert client.post("/api/stripe/webhook", data=payload, headers=headers).status_code == 200
+    assert client.post("/api/stripe/webhook", data=payload, headers=headers).status_code == 200
+    assert client.get("/api/checkout/status?session_id=cs_test_checkout123").json["status"] == "paid"
+
+
+def test_service_checkout_rejects_invalid_webhook_signature(tmp_path, monkeypatch):
+    monkeypatch.setenv("STRIPE_CHECKOUT_SECRET_KEY", "sk_test_example")
+    monkeypatch.setenv("STRIPE_WEBHOOK_SECRET", "whsec_example")
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://shop.example.test")
+    app = create_app(db_path=str(tmp_path / "checkout.db"), testing=True)
+    response = app.test_client().post(
+        "/api/stripe/webhook", data=b"{}", headers={"Stripe-Signature": "invalid"}
+    )
+    assert response.status_code == 400
+
+
+def test_live_checkout_requires_persistent_database(tmp_path, monkeypatch):
+    monkeypatch.setenv("STRIPE_CHECKOUT_SECRET_KEY", "sk_live_example")
+    monkeypatch.setenv("STRIPE_WEBHOOK_SECRET", "whsec_example")
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://shop.example.test")
+    with pytest.raises(RuntimeError, match="persistent database"):
+        create_app(db_path="/tmp/pocketbolt-live-test.db", testing=True)
+
+
+def test_legacy_live_stripe_key_fails_closed_instead_of_using_simulated_wallet(tmp_path, monkeypatch):
+    monkeypatch.setenv("STRIPE_SECRET_KEY", "sk_live_example")
+    monkeypatch.setenv("STRIPE_PUBLISHABLE_KEY", "pk_live_example")
+    with pytest.raises(ValueError, match="TEST keys"):
+        create_app(db_path=str(tmp_path / "live-key.db"), testing=True)

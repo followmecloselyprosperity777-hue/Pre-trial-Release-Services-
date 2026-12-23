@@ -1,5 +1,8 @@
-"""PocketBolt - a P2P payments prototype (TEST MODE, no real money)."""
+"""PocketBolt prototype: wallet transfers are simulated; service checkout is separate."""
+import hashlib
+import hmac
 import io
+import json
 import os
 import re
 import secrets
@@ -54,8 +57,12 @@ def create_app(db_path=None, testing=False):
     )
     db.init_db(app.config["DB_PATH"])
     sim = SimulatedProvider()
-    plaid, stripe = provider_config()
+    plaid, stripe, checkout = provider_config()
+    if (checkout and checkout.secret_key.startswith("sk_live_")
+            and os.path.abspath(app.config["DB_PATH"]).startswith("/tmp/")):
+        raise RuntimeError("Live Stripe Checkout requires a persistent database; /tmp is not durable.")
     login_failures = defaultdict(list)
+    checkout_attempts = defaultdict(list)
 
     # ------------------------------------------------------------ helpers
     def conn():
@@ -136,6 +143,23 @@ def create_app(db_path=None, testing=False):
     def source_json(s):
         return {k: s[k] for k in ("id", "kind", "provider", "label", "brand", "last4", "is_default", "created_at")}
 
+    def stripe_signature_valid(payload, signature, secret):
+        parts = {}
+        for item in (signature or "").split(","):
+            key, sep, value = item.partition("=")
+            if sep:
+                parts.setdefault(key, []).append(value)
+        try:
+            timestamp = int(parts["t"][0])
+            signatures = parts["v1"]
+        except (KeyError, IndexError, ValueError):
+            return False
+        if abs(time.time() - timestamp) > 300:
+            return False
+        signed = str(timestamp).encode() + b"." + payload
+        expected = hmac.new(secret.encode(), signed, hashlib.sha256).hexdigest()
+        return any(hmac.compare_digest(expected, candidate) for candidate in signatures)
+
     def add_source(user_id, kind, provider, info):
         c = conn()
         with ledger.atomic(c):
@@ -172,6 +196,10 @@ def create_app(db_path=None, testing=False):
     def index(_handle=None, _tab=None):
         return send_from_directory(STATIC, "index.html")
 
+    @app.get("/checkout")
+    def service_checkout():
+        return send_from_directory(STATIC, "checkout.html")
+
     @app.get("/sw.js")
     def sw():
         resp = send_from_directory(STATIC, "sw.js", mimetype="application/javascript")
@@ -199,7 +227,98 @@ def create_app(db_path=None, testing=False):
             "bank_provider": "plaid" if plaid else "simulated",
             "card_provider": "stripe" if stripe else "simulated",
             "stripe_publishable_key": stripe.publishable_key if stripe else None,
+            "service_checkout_enabled": checkout is not None,
         }
+
+    @app.post("/api/checkout")
+    def create_checkout():
+        if checkout is None:
+            return err("Service checkout is not configured.", 503)
+        ip = request.remote_addr or "?"
+        now = time.time()
+        checkout_attempts[ip] = [t for t in checkout_attempts[ip] if now - t < 600]
+        if len(checkout_attempts[ip]) >= 10:
+            return err("Too many checkout attempts. Please wait a few minutes.", 429)
+        checkout_attempts[ip].append(now)
+
+        b = body()
+        if not isinstance(b, dict):
+            return err("Invalid checkout request.")
+        try:
+            cents = parse_amount(b.get("amount"))
+        except LedgerError as exc:
+            return err(str(exc))
+        reference = b.get("reference") or ""
+        if not isinstance(reference, str):
+            return err("Reference must be text.")
+        reference = reference.strip()
+        if len(reference) > 80:
+            return err("Reference must be 80 characters or fewer.")
+        try:
+            stripe_session = checkout.create_session(cents, reference)
+        except ProviderError as exc:
+            return err(str(exc), 502)
+        conn().execute(
+            "INSERT INTO checkout_payments(checkout_session_id, amount_cents, reference) VALUES(?,?,?)",
+            (stripe_session["id"], cents, reference),
+        )
+        return {"ok": True, "url": stripe_session["url"]}
+
+    @app.get("/api/checkout/status")
+    def checkout_status():
+        session_id = (request.args.get("session_id") or "").strip()
+        if not re.fullmatch(r"cs_(test|live)_[A-Za-z0-9]+", session_id):
+            return err("Invalid checkout session.", 400)
+        row = conn().execute(
+            "SELECT status FROM checkout_payments WHERE checkout_session_id=?", (session_id,)
+        ).fetchone()
+        if row is None:
+            return err("Checkout session not found.", 404)
+        return {"ok": True, "status": row["status"]}
+
+    @app.post("/api/stripe/webhook")
+    def stripe_webhook():
+        if checkout is None:
+            return err("Stripe webhook is not configured.", 503)
+        payload = request.get_data()
+        if not stripe_signature_valid(payload, request.headers.get("Stripe-Signature"),
+                                      checkout.webhook_secret):
+            return err("Invalid Stripe signature.", 400)
+        try:
+            event = json.loads(payload)
+            event_id = event["id"]
+            event_type = event["type"]
+            stripe_session = event["data"]["object"]
+        except (TypeError, KeyError, json.JSONDecodeError):
+            return err("Invalid Stripe event.", 400)
+        if event_type not in ("checkout.session.completed", "checkout.session.async_payment_succeeded",
+                              "checkout.session.expired"):
+            return {"ok": True}
+        session_id = stripe_session.get("id")
+        if not session_id:
+            return err("Stripe event has no checkout session.", 400)
+        c = conn()
+        with ledger.atomic(c):
+            if c.execute("SELECT 1 FROM stripe_webhook_events WHERE event_id=?", (event_id,)).fetchone():
+                return {"ok": True}
+            payment = c.execute(
+                "SELECT * FROM checkout_payments WHERE checkout_session_id=?", (session_id,)
+            ).fetchone()
+            if payment is not None:
+                if event_type == "checkout.session.expired":
+                    c.execute(
+                        "UPDATE checkout_payments SET status='expired' WHERE checkout_session_id=? "
+                        "AND status='pending'", (session_id,)
+                    )
+                elif (stripe_session.get("payment_status") == "paid"
+                      and stripe_session.get("currency") == "usd"
+                      and stripe_session.get("amount_total") == payment["amount_cents"]):
+                    c.execute(
+                        "UPDATE checkout_payments SET status='paid', paid_at=datetime('now') "
+                        "WHERE checkout_session_id=? AND status='pending'", (session_id,)
+                    )
+            c.execute("INSERT INTO stripe_webhook_events(event_id) VALUES(?)", (event_id,))
+        return {"ok": True}
 
     @app.post("/api/signup")
     def signup():

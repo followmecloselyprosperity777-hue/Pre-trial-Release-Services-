@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0b0f14">
+  <title>Pay for a service · PocketBolt</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <main>
+    <div class="brand"><div class="logo">⚡</div>PocketBolt</div>
+    <section class="card stack" style="margin-top:24px">
+      <h1>Pay for a service</h1>
+      <p class="muted">Enter the amount from your invoice. Your card payment is securely processed by Stripe.</p>
+      <form id="checkout-form">
+        <label for="amount">Amount (USD)</label>
+        <input id="amount" name="amount" type="number" min="0.01" max="5000" step="0.01" inputmode="decimal" required>
+        <label for="reference">Invoice or reference (optional)</label>
+        <input id="reference" name="reference" maxlength="80" autocomplete="off">
+        <p id="message" class="muted small" role="status"></p>
+        <button id="submit" class="btn primary block" type="submit">Continue to secure checkout</button>
+      </form>
+      <p class="muted small">Maximum payment: $5,000.00. Do not enter bank login details here.</p>
+    </section>
+  </main>
+  <script src="/static/checkout.js" defer></script>
+</body>
+</html>

@@ -14,7 +14,7 @@ ICONS = STATIC / "icons"
 STATIC.mkdir(exist_ok=True)
 ICONS.mkdir(parents=True, exist_ok=True)
 
-for name in ("index.html", "app.js", "styles.css", "sw.js", "manifest.webmanifest"):
+for name in ("index.html", "app.js", "checkout.html", "checkout.js", "styles.css", "sw.js", "manifest.webmanifest"):
     source = ROOT / name
     if not source.is_file():
         raise SystemExit(f"Required PocketBolt frontend asset is missing: {source}")

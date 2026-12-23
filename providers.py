@@ -8,6 +8,8 @@
 * StripeProvider     - real Stripe (test mode) for saving cards with a
   SetupIntent and charging them with a PaymentIntent. Active when
   STRIPE_SECRET_KEY and STRIPE_PUBLISHABLE_KEY are set.
+* StripeCheckoutProvider - Stripe-hosted direct service payments, isolated from
+  the simulated wallet and configured with its own secret and webhook keys.
 
 The real providers talk to the public REST APIs with `requests`, so no SDKs
 are required. Keys are read only from environment variables.
@@ -15,6 +17,7 @@ are required. Keys are read only from environment variables.
 import os
 import secrets
 from datetime import date
+from urllib.parse import urlsplit
 
 import requests
 
@@ -219,10 +222,69 @@ class StripeProvider:
         return pi["id"]
 
 
+class StripeCheckoutProvider:
+    """Stripe-hosted checkout for direct merchant payments, not wallet funding."""
+    base = "https://api.stripe.com/v1"
+
+    def __init__(self, secret_key):
+        if not (secret_key.startswith("sk_test_") or secret_key.startswith("sk_live_")):
+            raise ValueError("Stripe Checkout requires a Stripe secret key.")
+        self.secret_key = secret_key
+
+    @classmethod
+    def from_env(cls):
+        secret_key = os.getenv("STRIPE_CHECKOUT_SECRET_KEY")
+        webhook_secret = os.getenv("STRIPE_WEBHOOK_SECRET")
+        base_url = os.getenv("PUBLIC_BASE_URL", "").rstrip("/")
+        if not secret_key and not webhook_secret and not base_url:
+            return None
+        if not secret_key or not webhook_secret or not base_url:
+            raise ValueError(
+                "Set STRIPE_CHECKOUT_SECRET_KEY, STRIPE_WEBHOOK_SECRET, and PUBLIC_BASE_URL together."
+            )
+        parsed_url = urlsplit(base_url)
+        if (parsed_url.scheme != "https" or not parsed_url.hostname or parsed_url.username
+                or parsed_url.password or parsed_url.path or parsed_url.query or parsed_url.fragment):
+            raise ValueError("PUBLIC_BASE_URL must be an HTTPS origin without a path.")
+        provider = cls(secret_key)
+        provider.webhook_secret = webhook_secret
+        provider.base_url = base_url
+        return provider
+
+    def create_session(self, cents, reference):
+        data = {
+            "mode": "payment",
+            "success_url": f"{self.base_url}/checkout?session_id={{CHECKOUT_SESSION_ID}}",
+            "cancel_url": f"{self.base_url}/checkout?cancelled=1",
+            "payment_method_types[0]": "card",
+            "line_items[0][price_data][currency]": "usd",
+            "line_items[0][price_data][product_data][name]": "Service payment",
+            "line_items[0][price_data][unit_amount]": cents,
+            "line_items[0][quantity]": 1,
+        }
+        if reference:
+            data["metadata[reference]"] = reference
+        try:
+            response = requests.post(
+                f"{self.base}/checkout/sessions",
+                data=data,
+                auth=(self.secret_key, ""),
+                headers={"Idempotency-Key": secrets.token_hex(16)},
+                timeout=20,
+            )
+            result = response.json()
+        except (requests.RequestException, ValueError) as exc:
+            raise ProviderError("Could not start Stripe Checkout. Please try again.") from exc
+        if response.status_code >= 400:
+            message = result.get("error", {}).get("message", "Stripe Checkout error")
+            raise ProviderError(message)
+        if not result.get("id") or not result.get("url"):
+            raise ProviderError("Stripe did not return a checkout link.")
+        return result
+
+
 def provider_config():
     plaid = PlaidProvider.from_env()
-    try:
-        stripe = StripeProvider.from_env()
-    except ValueError:
-        stripe = None
-    return plaid, stripe
+    stripe = StripeProvider.from_env()
+    checkout = StripeCheckoutProvider.from_env()
+    return plaid, stripe, checkout

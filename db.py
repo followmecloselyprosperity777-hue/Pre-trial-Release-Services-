@@ -56,6 +56,22 @@ CREATE TABLE IF NOT EXISTS money_requests (
     resolved_at   TEXT
 );
 
+CREATE TABLE IF NOT EXISTS checkout_payments (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    checkout_session_id TEXT NOT NULL UNIQUE,
+    amount_cents        INTEGER NOT NULL CHECK (amount_cents > 0),
+    reference           TEXT NOT NULL DEFAULT '',
+    status              TEXT NOT NULL DEFAULT 'pending'
+                        CHECK (status IN ('pending','paid','expired')),
+    created_at          TEXT NOT NULL DEFAULT (datetime('now')),
+    paid_at             TEXT
+);
+
+CREATE TABLE IF NOT EXISTS stripe_webhook_events (
+    event_id   TEXT PRIMARY KEY,
+    received_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE INDEX IF NOT EXISTS ix_tx_sender ON transactions(sender_id);
 CREATE INDEX IF NOT EXISTS ix_tx_recipient ON transactions(recipient_id);
 CREATE INDEX IF NOT EXISTS ix_req_payer ON money_requests(payer_id, status);
